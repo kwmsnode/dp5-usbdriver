@@ -1,0 +1,8 @@
+.vscode/
+build/
+USBの取り扱い/
+libdataplus（参照用）/
+*.o
+*.d01
+*.elf
+*.map
