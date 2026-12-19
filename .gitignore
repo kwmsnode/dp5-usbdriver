@@ -2,6 +2,7 @@
 build/
 USBの取り扱い/
 libdataplus（参照用）/
+詳細（理解用）/
 *.o
 *.d01
 *.elf

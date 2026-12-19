@@ -1,0 +1,444 @@
+usb_init.c の日本語擬似言語解説
+=================================
+
+このファイルは src/dp5usblib/usb_init.c の上から下へ、元の定義・関数・処理順を保って説明します。Cの文法を知らなくても追えるよう、式や分岐を日本語に置き換えます。説明対象はコードの構造すべてです。レジスタへ値を書く処理は、USBハードウェアの設定を変える処理です。
+
+用語
+----
+・定義（#define）: 名前に値や式を結び付ける置き換え規則。実行時に動く処理ではありません。
+・レジスタ: USBコントローラやクロック回路を操作・確認するためのメモリ上の特別な場所。
+・MMIO: メモリマップドI/O。通常のメモリのように見えるレジスタを読み書きする方法。
+・volatile: 読み書きを省略・まとめてはいけない印。レジスタは読み書き自体に意味があるため使います。
+・ビット: 数値の中の0/1の場所。1u << n は「n番目のビットだけを1にする値」です。
+・マスク: AND (&) で必要なビットだけを残したり、NOT (~) とOR (|) で特定ビットを操作したりする値。
+・uint8_t / uint16_t / uint32_t: それぞれ符号なし8/16/32ビット整数。
+・static関数: このCファイルの中からだけ呼べる関数。
+・extern関数: 定義本体は別のCファイルにあり、ここから呼び出す関数。
+・return: 関数を終えて呼び出し元へ値を返す。
+・タイムアウト: 永遠に待ち続けないよう、待つ回数に上限を設けること。
+・FIFO: USBデータを一時的にためる先入れ先出しバッファ。
+・EP0 / DCP: USBの制御要求に使うエンドポイント0と、そのコントローラ上の呼び名。
+・PHY: USBケーブル上の電気信号を扱う回路。
+・CPG: クロック/電源管理回路。周辺機能へクロックを供給する。
+・列挙: 接続後にPCが機器情報を読み、USB機器として認識する手続き。
+・NAK: USB要求に対して「今は応答できない」と返す状態。BUFは転送可能状態。
+
+1. インクルードとUSBポート選択（C 1～15行）
+------------------------------------------------
+#include <stdint.h>
+  8/16/32ビット整数型を使えるようにする。
+
+#include "usb_init.h"
+  usb_init() の宣言や共通定義を読み込む。
+
+#ifndef DP5_USE_USB1 ～ #endif
+  もし DP5_USE_USB1 がまだ定義されていなければ、DP5_USE_USB1 を 0 とする。
+  つまり、明示指定がなければUSB0を選ぶ。
+
+#if DP5_USE_USB1 == 0
+  もし選択値が0なら、以下のUSB0設定を使う。
+#define USBF_BASE 0xA4D80000UL
+  USB0コントローラのレジスタ基準アドレスを 0xA4D80000 とする。
+#define CPG_MSTPCR2_USB_STOP (1UL << 20)
+  USB0のクロック停止ビットを「20番目のビット」とする。
+#elif DP5_USE_USB1 == 1
+  そうでなく選択値が1なら、以下のUSB1設定を使う。
+#define USBF_BASE 0xA4D90000UL
+  USB1コントローラのレジスタ基準アドレスを 0xA4D90000 とする。
+#define CPG_MSTPCR2_USB_STOP (1UL << 21)
+  USB1のクロック停止ビットを「21番目のビット」とする。
+#else
+  それ以外の値なら、選択値が不正である。
+#error "DP5_USE_USB1 must be 0 or 1"
+  コンパイルをエラーにし、選択値は0か1でなければならないと知らせる。
+#endif
+  USB0/USB1の条件分岐を終える。
+
+2. レジスタ読み書きの短縮名（C 16～19行）
+----------------------------------------
+#define USB_REG16(offset) (*(volatile uint16_t *)(USBF_BASE + (offset)))
+  USBF_BASEにoffsetを足した場所を、volatileな16ビットレジスタとして扱う。
+  例: USB_REG16(REG_SYSCFG0) は、選択中USBFのSYSCFG0を指す。
+#define MMIO8(address) (*(volatile uint8_t *)(uintptr_t)(address))
+  addressの場所を、volatileな8ビットレジスタとして読み書きする。
+#define MMIO16(address) (*(volatile uint16_t *)(uintptr_t)(address))
+  addressの場所を、volatileな16ビットレジスタとして読み書きする。
+#define MMIO32(address) (*(volatile uint32_t *)(uintptr_t)(address))
+  addressの場所を、volatileな32ビットレジスタとして読み書きする。
+  uintptr_tはアドレスを整数として扱うための型変換用の型。
+  * はそのアドレスにある値を参照する意味。
+
+3. USBF内レジスタの位置（C 20～36行）
+------------------------------------
+以下はUSBF_BASEからの相対位置。例えば REG_SYSCFG0=0 なら基準アドレスそのもの。
+#define REG_SYSCFG0 0x00u
+  USB全体設定SYSCFG0の位置を0x00とする。
+#define REG_BUSWAIT 0x02u
+  バス待ち時間設定レジスタBUSWAITを0x02とする。
+#define REG_DVSTCTR0 0x08u
+  USBデバイス状態制御DVSTCTR0を0x08とする。
+#define REG_CFIFO 0x14u
+  制御FIFOのデータ読み書き口を0x14とする。
+#define REG_CFIFOSEL 0x20u
+  制御FIFOの選択・方向設定を0x20とする。
+#define REG_CFIFOCTR 0x22u
+  制御FIFOの状態・操作レジスタを0x22とする。
+#define REG_INTENB0 0x30u
+  USBイベント割り込み許可レジスタを0x30とする。
+#define REG_BRDYENB 0x36u
+  Buffer Readyイベント許可レジスタを0x36とする。
+#define REG_NRDYENB 0x38u
+  Not Readyイベント許可レジスタを0x38とする。
+#define REG_BEMPENB 0x3Au
+  Buffer Emptyイベント許可レジスタを0x3Aとする。
+#define REG_NRDYSTS 0x48u
+  Not Readyイベント状態レジスタを0x48とする。
+#define REG_BEMPSTS 0x4Au
+  Buffer Emptyイベント状態レジスタを0x4Aとする。
+#define REG_INTSTS0 0x40u
+  USBイベント状態レジスタを0x40とする。
+#define REG_DCPCFG 0x5Cu
+  制御エンドポイントDCPの設定位置を0x5Cとする。
+#define REG_DCPMAXP 0x5Eu
+  DCPの最大パケット長設定位置を0x5Eとする。
+#define REG_DCPCTR 0x60u
+  DCPの制御位置を0x60とする。
+#define REG_NOR_USB_INIT_C2 0xC2u
+  USBF基準位置から0xC2の追加初期化レジスタを指す。
+
+4. ビット値・サイズ・診断番号（C 37～74行）
+------------------------------------------
+SYSCFG0内のビット値:
+#define SYSCFG0_USBE 0x0001u
+  USBFコア有効ビットを0x0001とする。
+#define SYSCFG0_DPRPU 0x0010u
+  D+プルアップ制御ビットを0x0010とする。ONにするとPCへ接続を知らせる。
+#define SYSCFG0_HSE 0x0080u
+  Hi-Speed有効ビットを0x0080とする。
+#define SYSCFG0_SCKE 0x0400u
+  USBF内部クロック供給有効ビットを0x0400とする。
+
+CFIFO設定・状態ビット:
+#define CFIFOSEL_ISEL 0x0020u
+  FIFO方向選択ビット。1ならIN方向（機器からPCへ送信）にする。
+#define CFIFOSEL_BIGEND 0x0100u
+  FIFOデータのバイト順をビッグエンディアンに合わせるビット。
+#define CFIFOSEL_MBW 0x0400u
+  FIFOのメモリバス幅を16ビットにする設定ビット。
+#define CFIFOCTR_FRDY 0x2000u
+  FIFOがアクセス可能になったことを示す状態ビット。
+#define CFIFOCTR_BCLR 0x4000u
+  FIFOバッファをクリアする操作ビット。
+
+USBとCPGの値:
+#define USB_MPS_EP0 64u
+  EP0の最大パケットサイズを64バイトとする。
+#define USB_ENABLE_HIGH_SPEED 1u
+  Hi-Speed機能を有効にする設定値を1とする。
+#define CPG_USBCLKCR_ADDR 0xA4150014UL
+  USBクロック制御レジスタの絶対アドレスを0xA4150014とする。
+#define CPG_USBCLKCR_USB_STOP (1UL << 8)
+  USBクロック停止ビットを8番目のビットとする。
+
+イベント状態ビット（INTSTS0）:
+#define INTSTS0_VALID 0x0008u
+  SETUP要求が有効になったことを示すビット。
+#define INTSTS0_BRDY 0x0100u
+  FIFOが転送可能になったことを示すイベントビット。
+#define INTSTS0_CTRT 0x0800u
+  制御転送の段階が変化したことを示すビット。
+#define INTSTS0_BEMP 0x0400u
+  バッファが空になったことを示すビット。
+#define INTSTS0_DVST 0x1000u
+  USBデバイス状態が変化したことを示すビット。
+#define INTSTS0_SOFR 0x2000u
+  フレーム開始イベントを示すビット。
+#define INTSTS0_VBINT 0x8000u
+  VBUS関連イベントを示すビット。
+
+PIPE制御値:
+#define PIPECTR_PID_NAK 0x0000u
+  PIPEのPIDをNAK状態にする値。
+#define PIPECTR_PID_BUF 0x0001u
+  PIPEのPIDをBUF状態にする値。
+#define PIPECTR_SQCLR 0x0100u
+  PIPEのデータトグルを初期状態へ戻す操作ビット。
+#define PIPECTR_ACLRM 0x0200u
+  PIPEの自動クリア動作を指定するビット。
+
+タイマーと診断:
+#define NOR_TIMER_ADDR 0xA44D00D8UL
+  NORタイマーのアドレスを0xA44D00D8とする。
+#define NOR_TIMER_MASK 0x00FFFFFFUL
+  タイマー値の下位24ビットだけを取り出すマスク。
+#define NOR_TIMER_TICKS_PER_UNIT 33u
+  このコードで1時間単位として待つタイマー目盛りを33とする。
+#define CPG_DUMP_BASE 0xA4150000UL
+  CPGレジスタ記録の読み始めアドレス。
+#define CPG_DUMP_WORDS 25u
+  32ビット幅のCPG値を25個記録する。
+#define CPG_MSTPCR2_ADDR 0xA4150038UL
+  MSTPCR2レジスタの絶対アドレス。
+USB_INIT_STEP_CLOCK_GATES 2u
+  クロックゲート確認失敗を診断番号2とする。
+USB_INIT_STEP_PHY_CLOCK_WAIT 4u
+  PHYクロック待ち失敗を診断番号4とする。
+USB_INIT_STEP_USBF_SCKE 5u
+  USBFクロック有効化失敗を診断番号5とする。
+USB_INIT_STEP_USBF_CORE_ENABLE 6u
+  USBFコア有効化確認失敗を診断番号6とする。
+USB_INIT_STEP_DCP_FIFO_SELECT 7u
+  DCP FIFO選択失敗を診断番号7とする。
+USB_INIT_STEP_DCP_FIFO_READY 8u
+  DCP FIFO準備待ち失敗を診断番号8とする。
+USB_INIT_STEP_NOR_TIMER_WAIT 9u
+  NORタイマー待ち失敗を診断番号9とする。
+USB_INIT_STEP_DP5_PORT_CHECK 10u
+  DP5 USBポート状態確認失敗を診断番号10とする。
+
+5. 別ファイルとの共有データ（C 76～80行）
+----------------------------------------
+extern void record_usb_init_failure(uint8_t step);
+  別ファイルにあるrecord_usb_init_failure関数を呼び出せるよう宣言する。
+  引数stepに失敗段階の番号を渡すと、画面表示用の診断情報を記録する。
+uint32_t cpg_before[CPG_DUMP_WORDS];
+  初期化前のCPGレジスタ25個を保存する配列を作る。
+uint32_t cpg_after[CPG_DUMP_WORDS];
+  初期化後または失敗時のCPGレジスタ25個を保存する配列を作る。
+static uint32_t cpg_mstpcr2_before;
+  MSTPCR2の初期値を保存する。このファイル内だけで使う。
+
+6. イベント消去関数 usb_clear_status（C 80行）
+------------------------------------------------
+static void usb_clear_status(uint16_t bits)
+  bitsを引数として受け取る、このファイル内だけの関数。
+USB_REG16(REG_INTSTS0) = (uint16_t)~bits;
+  INTSTS0へbitsのビット反転を書き込む。
+  この状態レジスタは「0を書いたビットを消去する」方式なので、消したいbitsを0にする。
+  それ以外のビットには1を書き、意図せず消さないようにする。
+関数末尾に到達したら終了する（値は返さない）。
+
+7. FIFO準備待ち wait_fifo_ready（C 81～85行）
+-------------------------------------------------
+static uint8_t wait_fifo_ready(void)
+  FIFOが使える状態になるまで待つ関数。成功は1、失敗は0を返す。
+uint32_t timeout = 100000u;
+  最大待ち回数を100000にする。
+while (timeout-- != 0u)
+  timeoutが0でない間、1ずつ減らしながら繰り返す。
+  各回で次を行う:
+    もし CFIFOCTR の FRDYビットが0以外（立っている）なら1を返して終了する。
+  上限まで待ってもFRDYが立たなければ0を返す。
+
+8. FIFO選択 select_fifo（C 86～93行）
+--------------------------------------
+static uint8_t select_fifo(uint8_t pipe, uint8_t in_direction)
+  指定パイプのFIFOを選び、方向も設定する関数。成功1、失敗0。
+uint16_t value = (pipe & 0x0F) | BIGEND | MBW;
+  pipe番号の下位4ビットと、ビッグエンディアン・16ビット幅の設定をvalueにまとめる。
+uint32_t timeout = 100000u;
+  FIFO選択反映を待つ上限を100000回にする。
+if (in_direction)
+  もしin_directionがtrue（0以外）なら、
+    valueにISELビットを加え、IN方向を選ぶ。
+REG_CFIFOSELへvalueを書き込む。
+while (timeout-- != 0u)
+  上限まで、CFIFOSELの選択番号が反映されるのを確認する。
+  もしCFIFOSELの下位3ビットがpipeの下位3ビットと一致したら、
+    wait_fifo_ready()を呼び、その結果（成功1/失敗0）を返す。
+上限まで選択が反映されなければ0を返す。
+
+9. PHYクロック待ち wait_phy_clock（C 94～107行）
+-------------------------------------------------
+static uint8_t wait_phy_clock(void)
+  PHYクロックの状態ビットが14回切り替わるまで待つ。成功1、失敗0。
+previousに、アドレス0xA413FEC0の8ビット値の最下位ビットを保存する。
+  これは現在のクロック状態の記録。
+transitionsを0にする。
+  数えた切り替わり回数。
+timeoutを1000000にする。
+while (transitions < 14 かつ timeoutが0でない)
+  14回数えるか上限に達するまで繰り返す。
+  currentに同じレジスタの最下位ビットを読む。
+  もしcurrentとpreviousが違うなら、
+    previousをcurrentに更新し、transitionsを1増やす。
+  同じなら切り替わりを数えず、次の周回へ進む。
+最後に transitionsが14と等しければ1、そうでなければ0を返す。
+
+10. NORタイマー待ち wait_nor_timer_units（C 109～129行）
+----------------------------------------------------------
+static uint8_t wait_nor_timer_units(uint16_t units)
+  NORタイマーで指定units分待つ。成功1、時間切れ0を返す。
+uint16_t unit;
+  外側の繰り返し番号を用意する。
+for (unit = 0; unit < units; ++unit)
+  unitが0からunits未満の間、1ずつ増やして繰り返す。各周回が1単位の待ち。
+  previousにタイマー値を読み、下位24ビットだけ残す。
+  timeoutを1000000にする。
+  reachedを0にする（この単位の待ちが完了したかの印）。
+  while (timeout-- != 0u)
+    上限まで現在のタイマー値を下位24ビットで読む。
+    elapsed = (previous - current) & NOR_TIMER_MASK
+      24ビットの折り返しを考慮して、前回値からどれだけ進んだか計算する。
+    もしelapsedが33以上なら、
+      reachedを1にし、whileを抜ける。
+  この単位の待ちが終わらずreachedが0なら、0を返して関数を終了する。
+すべての単位を待ち終えたら1を返す。
+
+11. DP5 USBモード確認 wait_dp5_usb_mode（C 131～139行）
+-------------------------------------------------------
+static uint8_t wait_dp5_usb_mode(void)
+  DP5のポート状態を最大10回確認する。戻り値0/1/2で結果を表す。
+attemptを0から9まで繰り返す。
+  もしアドレス0xA4050162の値と0x02のANDが0なら、0を返す。
+    これは確認対象bit1が0で、期待するポート状態ではないという判定。
+  そうでなければNORタイマーを10単位待つ。
+    待ちに失敗したら2を返す（タイマー待ち失敗）。
+10回の確認と待ちを終えたら1を返す（ポート状態が保たれた）。
+
+12. CPGダンプ capture_cpg_dump（C 141～147行）
+------------------------------------------------
+static void capture_cpg_dump(uint32_t *values)
+  呼び出し側が渡した配列へCPGの値を記録する。
+indexを0から24まで繰り返す。
+  values[index]へ、CPG_DUMP_BASE + index * 4 の32ビット値を読む。
+  *4なのは各値が4バイト幅だから。
+25個を記録したら終了する。
+
+13. 基板初期化 usb_board_init_dp5（C 149～276行）
+----------------------------------------------------
+static uint8_t usb_board_init_dp5(uint8_t preserve_os_state)
+  DP5側のクロック、PHY、ピン、USBコアを初期化する関数。
+  preserve_os_stateが0なら通常初期化、0以外なら既存OS状態を保つモード。
+  成功1、失敗0を返す。
+
+最初に expected_syscfg0 を SCKE | USBE にする。
+#if USB_ENABLE_HIGH_SPEED が真なら、expected_syscfg0にHSEを加える。
+  最後に読み戻すべきSYSCFG0のビット組み合わせを作っている。
+
+もし preserve_os_state が真なら（既存OS状態を保つ経路）:
+  CPGの現在値を cpg_before に保存する。
+  MSTPCR2をcpg_mstpcr2_beforeに読み、同じ値をCPG配列の対応位置へ入れる。
+  SYSCFG0のSCKEを1にする。
+  もし読み戻したSCKEが0なら、
+    現在のCPG値をcpg_afterに保存し、失敗段階をUSBF_SCKEとして記録し、0を返す。
+  PHYクロックの14回切り替わりを待つ。
+  もし待ちに失敗したら、
+    CPG値を保存し、PHY_CLOCK_WAITを記録し、0を返す。
+  SYSCFG0のUSBEを1にする。
+  Hi-Speed設定が有効ならHSEも1にする。
+  CPG値をcpg_afterへ保存する。
+  もしSYSCFG0の読み戻し値にexpected_syscfg0の全ビットが揃っていなければ、
+    USBF_CORE_ENABLEを記録し、0を返す。
+  ここまで成功したら1を返す。
+
+通常モード（preserve_os_stateが偽）へ進む:
+  CPGの初期値をcpg_beforeへ保存する。
+  0xA4050180のビットを 0xFF3F とのANDで更新する（ピン選択設定）。
+  0xA4050182のビットを 0x3FFF とのANDで更新する。
+  0xA40501D4へ0を書き、接続通知信号を一度OFFにする。
+  USBクロック制御レジスタのUSB_STOPビットをクリアする。
+  もし読み戻してもUSB_STOPが残っていれば、CLOCK_GATESを記録して0を返す。
+  PHYクロックが14回切り替わるのを待つ。
+  失敗ならPHY_CLOCK_WAITを記録して0を返す。
+  MSTPCR2の値を読み、保存する。
+  その保存値のUSB停止ビットをクリアしてMSTPCR2へ書き戻す。
+  wait_dp5_usb_mode()の結果をmode_checkに入れる。
+    mode_checkが0ならDP5_PORT_CHECKを記録して0を返す。
+    mode_checkが2ならNOR_TIMER_WAITを記録して0を返す。
+  0xA40501D4へ0x0600を書き、USBデータ接続制御を設定する。
+  0xA40800A4へ8ビット値0x02を書く。
+  0xA4080094へ8ビット値0x30を書く。
+  0xA4080014を読み、0xFF0FとANDしてから0xFFD0とORした値を書き戻す。
+  0xA4080010を読み、0x0FFFとANDしてから0x8000とORした値を書き戻す。
+  CPG値をcpg_afterへ保存する。
+  次のどれかが成立するか確認する:
+    0xA40800A4のbit1が0、または
+    0xA4080094の0x30部分が0x30でない、または
+    0xA4080014の0xFFF0部分が0xFFD0でない、または
+    0xA4080010の0xF000部分が0x8000でない、または
+    MSTPCR2のUSB停止ビットが残っている、または
+    USBクロック制御のUSB停止ビットが残っている。
+  もしどれかが成立したらCLOCK_GATESを記録して0を返す。
+  NORタイマーを100単位待つ。失敗ならNOR_TIMER_WAITを記録して0を返す。
+  BUSWAITへ0x0004を書く。
+  SYSCFG0を0にしてUSBコア設定をいったんクリアする。
+  NORタイマーを1単位待つ。失敗ならNOR_TIMER_WAITを記録して0を返す。
+  SYSCFG0へSCKEを書き、USBクロック供給を開始する。
+  SCKEを読み戻して0ならUSBF_SCKEを記録し0を返す。
+  NORタイマーを10単位待つ。失敗ならNOR_TIMER_WAITを記録し0を返す。
+  SYSCFG0へSCKE | USBEを書き、USBEの順序でコアを有効にする。
+  NORタイマーを1単位待つ。失敗ならNOR_TIMER_WAITを記録し0を返す。
+  USBF内の追加レジスタREG_NOR_USB_INIT_C2へ0x0020を書く。
+#if USB_ENABLE_HIGH_SPEED が真なら:
+  SYSCFG0へSCKE | USBE | HSEを書く（DP5資料にある順序）。
+#endif
+  SYSCFG0を読み戻し、expected_syscfg0の全ビットが揃っているか確認する。
+  揃わなければUSBF_CORE_ENABLEを記録して0を返す。
+  すべて成功したら1を返す。
+
+14. USBコントローラ初期化 usb_controller_init（C 278～310行）
+---------------------------------------------------------------
+static uint8_t usb_controller_init(void)
+  USBF内のEP0、FIFO、イベントを準備し、最後にUSB接続を知らせる。
+  成功1、失敗0を返す。
+DCPCFGへ0を書く。
+  DCPの方向をOUT側の初期値にする。
+DCPMAXPへ64を書く。
+  EP0の最大パケットサイズを64バイトにする。
+select_fifo(0, 1)を呼び、FIFO番号0（制御FIFO）をIN方向に選ぶ。
+  もし選択または準備待ちに失敗したら、DCP_FIFO_SELECTを記録し0を返す。
+CFIFOCTRへBCLRを書く。
+  制御FIFOの内容をクリアする。
+wait_fifo_ready()が失敗したら、DCP_FIFO_READYを記録し0を返す。
+DVSTCTR0へ0x0020を書く。
+  DP5固有のUACT bit5を立て、USB動作を有効にする。
+INTENB0へ0を書く。
+  まず全体イベント許可を止める。
+BRDYENBへ0を書く。
+  BRDY個別イベントをいったん止める。
+NRDYENBへ0x0004を書く。
+  指定したNRDYイベントを有効にする。
+BEMPENBへ0を書く。
+  BEMP個別イベントをいったん止める。
+usb_clear_status(VBINT | SOFR | DVST | CTRT | BEMP | VALID)を呼ぶ。
+  指定した古いイベント状態を消去する。
+NRDYSTSへ~0x0004を書く。
+  NRDY状態の対象ビットをwrite-0-to-clear方式で整理する。
+BEMPSTSへ~0x0005を書く。
+  BEMP状態の対象ビットを同じ方式で整理する。
+INTENB0へ0x9F00を書く。
+  必要なUSBイベントを有効にする。
+BEMPENBへ0x0005を書く。
+  対象BEMPイベントを有効にする。
+NORタイマーを1単位待つ。
+  失敗したらNOR_TIMER_WAITを記録し0を返す。
+SYSCFG0のDPRPUを1にする。
+  D+プルアップを有効にし、PCへ接続を通知する。
+0xA40501D4へ0x0600を書く。
+  DP5のもう一方の接続制御もONにする。
+初期化成功として1を返す。
+
+15. 公開入口 usb_init（C 312～321行）
+--------------------------------------
+uint8_t usb_init(uint8_t preserve_os_state)
+  他のファイルから呼ぶUSB初期化の入口。成功1、失敗0を返す。
+usb_board_init_dp5(preserve_os_state)を呼ぶ。
+  基板、クロック、PHY、USBFコアを準備する。
+  もし失敗したら、その場で0を返す。コントローラ初期化へ進まない。
+もしpreserve_os_stateが偽なら、usb_controller_init()を呼ぶ。
+  もし失敗したら0を返す。
+もしpreserve_os_stateが真なら:
+  SYSCFG0のDPRPUを有効にする。
+  0xA40501D4の0x0600ビットを有効にする。
+  既存OS状態を保つ経路でもUSBの接続通知を行う。
+ここまで成功したら1を返す。
+
+呼び出しの大きな順序
+--------------------
+usb_init()
+  └─ usb_board_init_dp5()
+       ├─ preserve_os_stateが真: 既存状態を保ちながら必要なUSBF設定
+       └─ preserve_os_stateが偽: DP5クロック/PHY/ピン/USBFの初期化
+  └─ 通常モードなら usb_controller_init()
+       └─ EP0/FIFO/イベントを用意してからD+接続通知

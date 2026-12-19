@@ -70,6 +70,12 @@ while true; do
       printf 'Warning: received text does not match the input.\n' >&2
     fi
   else
+    if [[ -n $response ]]; then
+      printf 'Partial echo (no newline before timeout): %q\n' "$response"
+      if [[ $response != "$input" ]]; then
+        printf 'Warning: partial response does not match the input.\n' >&2
+      fi
+    fi
     printf 'Timed out waiting for echo from %s.\n' "$device" >&2
   fi
 done

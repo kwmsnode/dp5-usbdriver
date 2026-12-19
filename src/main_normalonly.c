@@ -1,4 +1,6 @@
+/* NORMALモードだけで動かす確認用プログラム。 */
 #include <stdint.h>
+#include "dp5usblib/usb_init.h"
 
 #include <graphics/color.h>
 #include <graphics/drawing.h>
@@ -56,6 +58,7 @@ static void usb_irq_restore(uint32_t saved_sr) {
 #define REG_CFIFOSEL 0x20u
 #define REG_CFIFOCTR 0x22u
 #define REG_BRDYSTS 0x46u
+#define REG_NRDYSTS 0x48u
 #define REG_BEMPSTS 0x004Au
 #define REG_INTENB0 0x30u
 #define REG_INTENB1 0x32u
@@ -93,6 +96,7 @@ static void usb_irq_restore(uint32_t saved_sr) {
 
 #define INTSTS0_VALID 0x0008u
 #define INTSTS0_BRDY 0x0100u
+#define INTSTS0_NRDY 0x0200u
 #define INTSTS0_CTRT 0x0800u
 #define INTSTS0_BEMP 0x0400u
 #define INTSTS0_DVST 0x1000u
@@ -175,9 +179,6 @@ static struct usb_init_diagnostic usb_init_diagnostic;
 static struct init_register_snapshot preinit_usbf[PREINIT_USBF_REG_COUNT];
 static struct init_register_snapshot preinit_phy[PREINIT_PHY_REG_COUNT];
 static struct init_register_snapshot preinit_gpio[PREINIT_GPIO_REG_COUNT];
-static uint32_t cpg_before[CPG_DUMP_WORDS];
-static uint32_t cpg_after[CPG_DUMP_WORDS];
-static uint32_t cpg_mstpcr2_before;
 
 static const uint8_t device_descriptor[] = {
   18, 0x01, 0x00, 0x02, 0xEF, 0x02, 0x01, USB_MPS_EP0,
@@ -227,6 +228,19 @@ static uint16_t debug_ep0_fifo_expected;
 static uint8_t debug_ep0_bemp_seen;
 static uint8_t debug_valid_before_buf;
 static uint8_t debug_valid_after_clear;
+/* 送信がどこまで進んだかを画面に残す。 */
+static uint8_t debug_tx_stage;
+static uint16_t debug_tx_queue_count;
+static uint16_t debug_tx_pipe2ctr;
+static uint16_t debug_tx_fifosel;
+static uint16_t debug_tx_fifoctr;
+static uint16_t debug_tx_packet_length;
+static uint8_t debug_tx_last_byte;
+static uint16_t debug_tx_nrdysts;
+static uint16_t debug_tx_bempsts;
+static uint16_t debug_pipe2_nrdy_count;
+static uint16_t debug_pipe2_bemp_count;
+static uint16_t debug_rx_bytes;
 
 static char display_lines[DISPLAY_LINES][DISPLAY_LINE_SIZE];
 static char current_line[DISPLAY_LINE_SIZE];
@@ -262,12 +276,23 @@ static uint8_t wait_fifo_ready(void) {
   return 0;
 }
 
+/* FIFO切り替えが反映されたことを、読み戻しで確かめる。 */
+static uint8_t wait_fifo_selection(uint8_t pipe) {
+  uint32_t timeout = 100000u;
+
+  while (timeout-- != 0u) {
+    if ((USB_REG16(REG_CFIFOSEL) & 0x0007u) == (pipe & 0x07u)) return 1;
+  }
+  return 0;
+}
+
 static uint8_t select_fifo(uint8_t pipe, uint8_t in_direction) {
   uint16_t value =
       (uint16_t)(pipe & 0x0Fu) | CFIFOSEL_BIGEND | CFIFOSEL_MBW;
 
   if (in_direction) value |= CFIFOSEL_ISEL;
   USB_REG16(REG_CFIFOSEL) = value;
+  if (!wait_fifo_selection(pipe)) return 0;
   return wait_fifo_ready();
 }
 
@@ -281,13 +306,16 @@ static uint8_t fifo_write_bytes(const uint8_t *data, uint16_t length) {
 
   if ((length & 1u) != 0u) {
     uint16_t fifo_select = USB_REG16(REG_CFIFOSEL);
+    uint16_t last_word;
     USB_REG16(REG_CFIFOSEL) =
         (uint16_t)(fifo_select & (uint16_t)~CFIFOSEL_MBW);
     if (!wait_fifo_ready()) {
       USB_REG16(REG_CFIFOSEL) = fifo_select;
       return 0;
     }
-    *(volatile uint8_t *)(USBF_BASE + REG_CFIFO) = data[length - 1u];
+    /* BIGEND時の最後の1バイトは16ビット幅の上位側に置く。 */
+    last_word = (uint16_t)((uint16_t)data[length - 1u] << 8);
+    USB_REG16(REG_CFIFO) = last_word;
     USB_REG16(REG_CFIFOSEL) = fifo_select;
   }
   return 1;
@@ -310,7 +338,8 @@ static uint8_t fifo_read_bytes(uint8_t *data, uint16_t length) {
       USB_REG16(REG_CFIFOSEL) = fifo_select;
       return 0;
     }
-    data[length - 1u] = USB_REG8(REG_CFIFO);
+    /* BIGEND時の最後の1バイトは16ビット幅の上位側から読む。 */
+    data[length - 1u] = (uint8_t)(USB_REG16(REG_CFIFO) >> 8);
     USB_REG16(REG_CFIFOSEL) = fifo_select;
   }
   return 1;
@@ -801,6 +830,7 @@ static void usb_bulk_receive(void) {
     }
     display_receive_byte(packet[i]);
   }
+  debug_rx_bytes = (uint16_t)(debug_rx_bytes + available);
 }
 
 static void usb_bulk_transmit(void) {
@@ -808,18 +838,52 @@ static void usb_bulk_transmit(void) {
   uint16_t i;
   uint8_t packet[USB_MPS_BULK_HS];
 
-  if (tx_head == tx_tail) return;
+  debug_tx_queue_count = tx_queue_count();
+  debug_tx_pipe2ctr = USB_REG16(REG_PIPE2CTR);
+  if (tx_head == tx_tail) {
+    debug_tx_stage = 0;
+    return;
+  }
 
-  /* 1. まず PIPE2 を選択して INBUFM (bit14 = 0x4000: 送信バッファにデータ残存) が 0 か確認 */
-  if ((USB_REG16(REG_PIPE2CTR) & 0x4000u) != 0u) return;
+  if (debug_tx_stage != 1u) display_dirty = 1;
+  debug_tx_stage = 1;
+  /* 送信中のデータが残っていれば、次の分はまだ積まない。 */
+  if ((debug_tx_pipe2ctr & 0x4000u) != 0u) return;
 
-  /* 2. CURPIPE と ISEL を安全に切り替える（一旦 CURPIPE=0 にしてから PIPE2 + ISEL=1 をセット） */
+  /* 前回までの記録を消し、この1回の送信で起きる変化だけを見る。 */
+  USB_REG16(REG_NRDYSTS) = (uint16_t)~0x0004u;
+  USB_REG16(REG_BEMPSTS) = (uint16_t)~0x0004u;
+  debug_tx_nrdysts = USB_REG16(REG_NRDYSTS);
+  debug_tx_bempsts = USB_REG16(REG_BEMPSTS);
+  display_dirty = 1;
+
+  /* いったん選択を外し、PIPE2への切り替わりを確認してから使う。 */
   USB_REG16(REG_CFIFOSEL) = CFIFOSEL_BIGEND | CFIFOSEL_MBW;
+  if (!wait_fifo_selection(0u)) {
+    debug_tx_stage = 5;
+    display_dirty = 1;
+    return;
+  }
   USB_REG16(REG_CFIFOSEL) = 2u | CFIFOSEL_ISEL | CFIFOSEL_BIGEND | CFIFOSEL_MBW;
-  if (!wait_fifo_ready()) return;
+  if (!wait_fifo_selection(2u)) {
+    debug_tx_fifosel = USB_REG16(REG_CFIFOSEL);
+    debug_tx_stage = 5;
+    display_dirty = 1;
+    return;
+  }
+  debug_tx_fifosel = USB_REG16(REG_CFIFOSEL);
+  debug_tx_stage = 2;
+  if (!wait_fifo_ready()) {
+    debug_tx_fifoctr = USB_REG16(REG_CFIFOCTR);
+    debug_tx_stage = 3;
+    display_dirty = 1;
+    return;
+  }
+  debug_tx_fifoctr = USB_REG16(REG_CFIFOCTR);
 
   count = tx_queue_count();
   if (count > bulk_mps) count = bulk_mps;
+  debug_tx_packet_length = count;
   for (i = 0; i < count; ++i) {
     packet[i] = tx_queue[tx_tail];
     tx_tail = (uint16_t)((tx_tail + 1u) & TX_QUEUE_MASK);
@@ -830,15 +894,25 @@ static void usb_bulk_transmit(void) {
     return;
   }
 
-  /* 3. BVAL を立ててパケット確定し、PIPE2 の PID を BUF にしてホストからの IN トークンを待つ */
+  /* キューから取り出した長さと末尾を控える。DTLNは送信長ではない。 */
+  debug_tx_last_byte = count != 0u ? packet[count - 1u] : 0u;
+
+  /* データを送信待ちにし、後から状態を画面で見られるようにする。 */
   USB_REG16(REG_CFIFOCTR) = CFIFOCTR_BVAL;
   USB_REG16(REG_PIPE2CTR) = PIPECTR_PID_BUF;
+  debug_tx_pipe2ctr = USB_REG16(REG_PIPE2CTR);
+  debug_tx_queue_count = tx_queue_count();
+  debug_tx_stage = 4;
+  display_dirty = 1;
 }
 
 static void usb_poll(void) {
   uint16_t status = USB_REG16(REG_INTSTS0);
   uint16_t current_intsts0;
   uint16_t current_dvstctr0;
+  uint16_t current_pipe2ctr;
+  uint16_t current_nrdysts;
+  uint16_t current_bempsts;
 
   if ((status & INTSTS0_VBINT) != 0) {
     usb_clear_status(INTSTS0_VBINT);
@@ -872,7 +946,11 @@ static void usb_poll(void) {
   } else {
     if ((status & INTSTS0_BEMP) != 0) {
       uint16_t bemp_status = USB_REG16(REG_BEMPSTS);
-      USB_REG16(REG_BEMPSTS) = (uint16_t)~0x0001u;
+      if ((bemp_status & 0x0004u) != 0u) {
+        ++debug_pipe2_bemp_count;
+        display_dirty = 1;
+      }
+      USB_REG16(REG_BEMPSTS) = (uint16_t)~0x0005u;
       usb_clear_status(INTSTS0_BEMP);
       if ((bemp_status & 0x0001u) != 0u) {
         debug_ep0_bemp_seen = 1;
@@ -881,6 +959,17 @@ static void usb_poll(void) {
           dcp_stall();
         }
       }
+    }
+
+    status = USB_REG16(REG_INTSTS0);
+    if ((status & INTSTS0_NRDY) != 0u) {
+      uint16_t nrdy_status = USB_REG16(REG_NRDYSTS);
+      if ((nrdy_status & 0x0004u) != 0u) {
+        ++debug_pipe2_nrdy_count;
+        display_dirty = 1;
+        USB_REG16(REG_NRDYSTS) = (uint16_t)~0x0004u;
+      }
+      usb_clear_status(INTSTS0_NRDY);
     }
 
     status = USB_REG16(REG_INTSTS0);
@@ -913,12 +1002,22 @@ static void usb_poll(void) {
 
   current_intsts0 = USB_REG16(REG_INTSTS0);
   current_dvstctr0 = USB_REG16(REG_DVSTCTR0);
+  current_pipe2ctr = USB_REG16(REG_PIPE2CTR);
+  current_nrdysts = USB_REG16(REG_NRDYSTS);
+  current_bempsts = USB_REG16(REG_BEMPSTS);
   if (current_intsts0 != debug_intsts0 ||
-      current_dvstctr0 != debug_dvstctr0) {
+      current_dvstctr0 != debug_dvstctr0 ||
+      current_pipe2ctr != debug_tx_pipe2ctr ||
+      current_nrdysts != debug_tx_nrdysts ||
+      current_bempsts != debug_tx_bempsts) {
     display_dirty = 1;
   }
   debug_intsts0 = current_intsts0;
   debug_dvstctr0 = current_dvstctr0;
+  /* 毎回最新値を保存し、表示が古いままにならないようにする。 */
+  debug_tx_pipe2ctr = current_pipe2ctr;
+  debug_tx_nrdysts = current_nrdysts;
+  debug_tx_bempsts = current_bempsts;
 }
 
 static void set_register_snapshot(struct init_register_snapshot *snapshot,
@@ -979,7 +1078,7 @@ static void capture_preinit_dump(void) {
                         MMIO32(CPG_MSTPCR2_ADDR), 32);
 }
 
-static void record_usb_init_failure(uint8_t step) {
+void record_usb_init_failure(uint8_t step) {
   usb_init_diagnostic.step = step;
 
   snapshot_register(0, "SYSCFG0", USBF_BASE + REG_SYSCFG0,
@@ -1115,9 +1214,9 @@ static void draw_preinit_dump_page(struct font *font, uint8_t page,
 
   set_pen(create_rgb16(255, 190, 100));
   render_text(8, (uint16_t)(SCREEN_HEIGHT - line_height * 2u),
-              "UP/DOWN/ENTER: page  LEFT/RIGHT: mode");
+              "UP/DOWN/ENTER: page");
   render_text(8, (uint16_t)(SCREEN_HEIGHT - line_height),
-              "F1: start  POWER/BACK: exit");
+              "C: start  POWER/BACK: exit");
   lcdc_copy_vram();
 }
 
@@ -1125,6 +1224,7 @@ static uint8_t preinit_dump_menu(struct font *font, uint8_t *init_mode) {
   uint8_t page = 0;
   uint8_t redraw = 1;
 
+  /* この版では通常の初期化だけを使う。 */
   *init_mode = USB_INIT_MODE_NORMAL;
   while (1) {
     if (redraw) {
@@ -1145,13 +1245,8 @@ static uint8_t preinit_dump_menu(struct font *font, uint8_t *init_mode) {
       page = (uint8_t)((page + 1u) % PREINIT_PAGE_COUNT);
       redraw = 1;
     }
-    if (get_key_pressed(KEY_LEFT) || get_key_pressed(KEY_RIGHT)) {
-      *init_mode = *init_mode == USB_INIT_MODE_NORMAL
-                       ? USB_INIT_MODE_PRESERVE_OS
-                       : USB_INIT_MODE_NORMAL;
-      redraw = 1;
-    }
-    if (get_key_pressed(KEY_FUNC_1)) return 1;
+    /* Cキーで通常のUSB初期化を始める。 */
+    if (get_key_pressed(KEY_CHAR_C)) return 1;
   }
 }
 
@@ -1275,232 +1370,6 @@ static void draw_usb_init_error(struct font *font, uint8_t cpg_dump_page) {
   lcdc_copy_vram();
 }
 
-static uint8_t wait_phy_clock(void) {
-  uint8_t previous = (uint8_t)(MMIO8(0xA413FEC0UL) & 1u);
-  uint8_t transitions = 0;
-  uint32_t timeout = 1000000u;
-
-  while (transitions < 14u && timeout-- != 0u) {
-    uint8_t current = (uint8_t)(MMIO8(0xA413FEC0UL) & 1u);
-    if (current != previous) {
-      previous = current;
-      ++transitions;
-    }
-  }
-  return transitions == 14u;
-}
-
-static uint8_t wait_nor_timer_units(uint16_t units) {
-  uint16_t unit;
-
-  for (unit = 0; unit < units; ++unit) {
-    uint32_t previous = MMIO32(NOR_TIMER_ADDR) & NOR_TIMER_MASK;
-    uint32_t timeout = 1000000u;
-    uint8_t reached = 0;
-
-    while (timeout-- != 0u) {
-      uint32_t current = MMIO32(NOR_TIMER_ADDR) & NOR_TIMER_MASK;
-      uint32_t elapsed = (previous - current) & NOR_TIMER_MASK;
-
-      if (elapsed >= NOR_TIMER_TICKS_PER_UNIT) {
-        reached = 1;
-        break;
-      }
-    }
-    if (!reached) return 0;
-  }
-  return 1;
-}
-
-static uint8_t wait_dp5_usb_mode(void) {
-  uint8_t attempt;
-
-  for (attempt = 0; attempt < 10u; ++attempt) {
-    if ((MMIO8(0xA4050162UL) & 0x02u) == 0u) return 0;
-    if (!wait_nor_timer_units(10u)) return 2;
-  }
-  return 1;
-}
-
-static void capture_cpg_dump(uint32_t *values) {
-  uint8_t index;
-
-  for (index = 0; index < CPG_DUMP_WORDS; ++index) {
-    values[index] = MMIO32(CPG_DUMP_BASE + (uint32_t)index * 4u);
-  }
-}
-
-static uint8_t usb_board_init_dp5(uint8_t preserve_os_state) {
-  uint16_t expected_syscfg0 = SYSCFG0_SCKE | SYSCFG0_USBE;
-
-#if USB_ENABLE_HIGH_SPEED
-  expected_syscfg0 |= SYSCFG0_HSE;
-#endif
-
-  if (preserve_os_state) {
-    capture_cpg_dump(cpg_before);
-    cpg_mstpcr2_before = MMIO32(CPG_MSTPCR2_ADDR);
-    cpg_before[(CPG_MSTPCR2_ADDR - CPG_DUMP_BASE) / 4u] =
-        cpg_mstpcr2_before;
-
-    USB_REG16(REG_SYSCFG0) |= SYSCFG0_SCKE;
-    if ((USB_REG16(REG_SYSCFG0) & SYSCFG0_SCKE) == 0u) {
-      capture_cpg_dump(cpg_after);
-      record_usb_init_failure(USB_INIT_STEP_USBF_SCKE);
-      return 0;
-    }
-    if (!wait_phy_clock()) {
-      capture_cpg_dump(cpg_after);
-      record_usb_init_failure(USB_INIT_STEP_PHY_CLOCK_WAIT);
-      return 0;
-    }
-
-    USB_REG16(REG_SYSCFG0) |= SYSCFG0_USBE;
-#if USB_ENABLE_HIGH_SPEED
-    USB_REG16(REG_SYSCFG0) |= SYSCFG0_HSE;
-#endif
-    capture_cpg_dump(cpg_after);
-    if ((USB_REG16(REG_SYSCFG0) & expected_syscfg0) != expected_syscfg0) {
-      record_usb_init_failure(USB_INIT_STEP_USBF_CORE_ENABLE);
-      return 0;
-    }
-    return 1;
-  }
-
-  /* DP5 uses the USB connection-control register, not the DP3/DP4 power GPIOs. */
-  capture_cpg_dump(cpg_before);
-  MMIO16(0xA4050180UL) &= 0xFF3Fu;
-  MMIO16(0xA4050182UL) &= 0x3FFFu;
-  MMIO16(0xA40501D4UL) = 0;
-
-  MMIO32(CPG_USBCLKCR_ADDR) &= ~CPG_USBCLKCR_USB_STOP;
-  if ((MMIO32(CPG_USBCLKCR_ADDR) & CPG_USBCLKCR_USB_STOP) != 0u) {
-    record_usb_init_failure(USB_INIT_STEP_CLOCK_GATES);
-    return 0;
-  }
-  if (!wait_phy_clock()) {
-    record_usb_init_failure(USB_INIT_STEP_PHY_CLOCK_WAIT);
-    return 0;
-  }
-
-  cpg_mstpcr2_before = MMIO32(CPG_MSTPCR2_ADDR);
-  cpg_before[(CPG_MSTPCR2_ADDR - CPG_DUMP_BASE) / 4u] =
-      cpg_mstpcr2_before;
-  MMIO32(CPG_MSTPCR2_ADDR) =
-      cpg_mstpcr2_before & ~CPG_MSTPCR2_USB_STOP;
-
-  {
-    uint8_t mode_check = wait_dp5_usb_mode();
-    if (mode_check == 0u) {
-      record_usb_init_failure(USB_INIT_STEP_DP5_PORT_CHECK);
-      return 0;
-    }
-    if (mode_check == 2u) {
-      record_usb_init_failure(USB_INIT_STEP_NOR_TIMER_WAIT);
-      return 0;
-    }
-  }
-
-  MMIO16(0xA40501D4UL) = 0x0600u;
-  MMIO8(0xA40800A4UL) = 0x02u;
-  MMIO8(0xA4080094UL) = 0x30u;
-  MMIO16(0xA4080014UL) =
-      (uint16_t)((MMIO16(0xA4080014UL) & 0xFF0Fu) | 0xFFD0u);
-  MMIO16(0xA4080010UL) =
-      (uint16_t)((MMIO16(0xA4080010UL) & 0x0FFFu) | 0x8000u);
-
-  capture_cpg_dump(cpg_after);
-  if ((MMIO8(0xA40800A4UL) & 0x02u) == 0u ||
-      (MMIO8(0xA4080094UL) & 0x30u) != 0x30u ||
-      (MMIO16(0xA4080014UL) & 0xFFF0u) != 0xFFD0u ||
-      (MMIO16(0xA4080010UL) & 0xF000u) != 0x8000u ||
-      (MMIO32(CPG_MSTPCR2_ADDR) & CPG_MSTPCR2_USB_STOP) != 0u ||
-      (MMIO32(CPG_USBCLKCR_ADDR) & CPG_USBCLKCR_USB_STOP) != 0u) {
-    record_usb_init_failure(USB_INIT_STEP_CLOCK_GATES);
-    return 0;
-  }
-
-  if (!wait_nor_timer_units(100u)) {
-    record_usb_init_failure(USB_INIT_STEP_NOR_TIMER_WAIT);
-    return 0;
-  }
-
-  USB_REG16(REG_BUSWAIT) = 0x0004u;
-  USB_REG16(REG_SYSCFG0) = 0;
-  if (!wait_nor_timer_units(1u)) {
-    record_usb_init_failure(USB_INIT_STEP_NOR_TIMER_WAIT);
-    return 0;
-  }
-  USB_REG16(REG_SYSCFG0) = SYSCFG0_SCKE;
-  if ((USB_REG16(REG_SYSCFG0) & SYSCFG0_SCKE) == 0u) {
-    record_usb_init_failure(USB_INIT_STEP_USBF_SCKE);
-    return 0;
-  }
-  if (!wait_nor_timer_units(10u)) {
-    record_usb_init_failure(USB_INIT_STEP_NOR_TIMER_WAIT);
-    return 0;
-  }
-
-  USB_REG16(REG_SYSCFG0) = SYSCFG0_SCKE | SYSCFG0_USBE;
-  if (!wait_nor_timer_units(1u)) {
-    record_usb_init_failure(USB_INIT_STEP_NOR_TIMER_WAIT);
-    return 0;
-  }
-  USB_REG16(REG_NOR_USB_INIT_C2) = 0x0020u;
-#if USB_ENABLE_HIGH_SPEED
-  USB_REG16(REG_SYSCFG0) =
-      SYSCFG0_SCKE | SYSCFG0_USBE | SYSCFG0_HSE;
-#endif
-  if ((USB_REG16(REG_SYSCFG0) & expected_syscfg0) != expected_syscfg0) {
-    record_usb_init_failure(USB_INIT_STEP_USBF_CORE_ENABLE);
-    return 0;
-  }
-
-  return 1;
-}
-
-static uint8_t usb_controller_init(void) {
-  USB_REG16(REG_DCPCFG) = 0;
-  USB_REG16(REG_DCPMAXP) = USB_MPS_EP0;
-
-  if (!select_fifo(0, 1)) {
-    record_usb_init_failure(USB_INIT_STEP_DCP_FIFO_SELECT);
-    return 0;
-  }
-  USB_REG16(REG_CFIFOCTR) = CFIFOCTR_BCLR;
-  if (!wait_fifo_ready()) {
-    record_usb_init_failure(USB_INIT_STEP_DCP_FIFO_READY);
-    return 0;
-  }
-
-  USB_REG16(REG_SYSCFG0) |= SYSCFG0_DPRPU;
-  if (!wait_nor_timer_units(1u)) {
-    record_usb_init_failure(USB_INIT_STEP_NOR_TIMER_WAIT);
-    return 0;
-  }
-  USB_REG16(REG_DVSTCTR0) = 0;
-  USB_REG16(REG_INTENB0) = 0;
-  USB_REG16(REG_BRDYENB) = 0;
-  USB_REG16(REG_NRDYENB) = 0;
-  USB_REG16(REG_BEMPENB) = 0;
-  usb_clear_status(INTSTS0_VBINT | INTSTS0_SOFR | INTSTS0_DVST |
-                   INTSTS0_CTRT | INTSTS0_BEMP | INTSTS0_VALID);
-  USB_REG16(REG_INTENB0) = 0x9D00u;
-  USB_REG16(REG_BEMPENB) = 0x0001u;
-  return 1;
-}
-
-static uint8_t usb_init(uint8_t preserve_os_state) {
-  if (!usb_board_init_dp5(preserve_os_state)) return 0;
-  if (!preserve_os_state && !usb_controller_init()) return 0;
-
-  if (preserve_os_state) {
-    USB_REG16(REG_SYSCFG0) |= SYSCFG0_DPRPU;
-    MMIO16(0xA40501D4UL) |= 0x0600u;
-  }
-  return 1;
-}
-
 static void usb_disconnect_dp5(uint8_t preserve_os_state) {
   uint32_t saved_sr = usb_irq_save_and_disable();
 
@@ -1606,12 +1475,52 @@ static void draw_screen(struct font *font) {
   debug_line[position] = '\0';
   render_text(8, (uint16_t)(8u + line_height * 6u), debug_line);
 
+  position = 0;
+  append_text(debug_line, &position, "TX stage=");
+  append_hex8(debug_line, &position, debug_tx_stage);
+  append_text(debug_line, &position, " queue=");
+  append_hex16(debug_line, &position, debug_tx_queue_count);
+  append_text(debug_line, &position, " RX=");
+  append_hex16(debug_line, &position, debug_rx_bytes);
+  append_text(debug_line, &position, " B#=");
+  append_hex16(debug_line, &position, debug_pipe2_bemp_count);
+  append_text(debug_line, &position, " N#=");
+  append_hex16(debug_line, &position, debug_pipe2_nrdy_count);
+  debug_line[position] = '\0';
+  set_pen(create_rgb16(255, 220, 120));
+  render_text(8, (uint16_t)(8u + line_height * 7u), debug_line);
+
+  position = 0;
+  append_text(debug_line, &position, "PIPE2=");
+  append_hex16(debug_line, &position, debug_tx_pipe2ctr);
+  append_text(debug_line, &position, " NRDY=");
+  append_hex16(debug_line, &position, debug_tx_nrdysts);
+  append_text(debug_line, &position, " BEMP=");
+  append_hex16(debug_line, &position, debug_tx_bempsts);
+  debug_line[position] = '\0';
+  render_text(8, (uint16_t)(8u + line_height * 8u), debug_line);
+
+  position = 0;
+  append_text(debug_line, &position, "FIFOSEL=");
+  append_hex16(debug_line, &position, debug_tx_fifosel);
+  append_text(debug_line, &position, " FIFOCTR=");
+  append_hex16(debug_line, &position, debug_tx_fifoctr);
+  append_text(debug_line, &position, " DTLN=");
+  append_hex16(debug_line, &position,
+               (uint16_t)(debug_tx_fifoctr & CFIFOCTR_DTLN));
+  append_text(debug_line, &position, " TXN=");
+  append_hex16(debug_line, &position, debug_tx_packet_length);
+  append_text(debug_line, &position, " LAST=");
+  append_hex8(debug_line, &position, debug_tx_last_byte);
+  debug_line[position] = '\0';
+  render_text(8, (uint16_t)(8u + line_height * 9u), debug_line);
+
   set_pen(create_rgb16(180, 220, 255));
-  render_text(8, (uint16_t)(8u + line_height * 7u),
+  render_text(8, (uint16_t)(8u + line_height * 10u),
               "Received text (echoed to PC):");
 
   set_pen(create_rgb16(255, 255, 255));
-  y = (uint16_t)(8u + line_height * 9u);
+  y = (uint16_t)(8u + line_height * 12u);
   for (i = 0; i < DISPLAY_LINES; ++i) {
     if (y + line_height >= SCREEN_HEIGHT - line_height) break;
     if (display_lines[i][0] != '\0') {
@@ -1645,15 +1554,17 @@ int main(void *ptr) {
   font = get_font();
   if (font == 0) return -2;
 
-  /* Freeze OS USB handling before taking the register snapshot. */
+  /* USBの初期状態を記録する間、割り込みを止めておく。 */
   saved_sr = usb_irq_save_and_disable();
   capture_preinit_dump();
+  /* 起動直後の画面でCを押すと、通常モードで開始する。 */
   if (!preinit_dump_menu(font, &init_mode)) {
     usb_irq_restore(saved_sr);
     return -2;
   }
 
-  if (!usb_init(init_mode)) {
+  /* クロック、USB本体の順に準備する。 */
+  if (!usb_init(USB_INIT_MODE_NORMAL)) {
     uint8_t cpg_dump_page = 0;
 
     usb_irq_restore(saved_sr);
@@ -1671,6 +1582,7 @@ int main(void *ptr) {
     }
   }
 
+  /* USB状態確認と画面更新を続ける。 */
   display_dirty = 1;
   while (1) {
     usb_poll();
